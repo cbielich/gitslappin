@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { Config } from '../config';
 import type { RepoRegistry } from '../state/registry';
-import { createTerminalHub, type SpawnPty, type TerminalHub } from './hub';
+import { createTerminalHub, safeGroupKill, type SpawnPty, type TerminalHub } from './hub';
 
 /** node-pty is an optional dependency: if it does not load, the terminal is unavailable and nothing else breaks (design item 1). */
 export function loadSpawnPty(): SpawnPty | null {
@@ -37,6 +37,17 @@ export function createRealTerminalHub(config: Pick<Config, 'bind' | 'port'>, reg
     runTaskkill: (file, args) => {
       spawnSync(file, args, { windowsHide: true, stdio: 'ignore', timeout: 5000 });
     },
+    etcShells: () => {
+      try {
+        return readFileSync('/etc/shells', 'utf8')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l !== '' && !l.startsWith('#'));
+      } catch {
+        return [];
+      }
+    },
+    killGroup: (pid) => safeGroupKill(pid, (p, s) => process.kill(p, s)),
   });
 }
 

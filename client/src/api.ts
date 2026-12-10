@@ -155,7 +155,7 @@ export const api = {
   recent: () => request<RepoInfo[]>('GET', '/api/recent'),
   /** V6: `desktop` is true only on a Windows server bound to 127.0.0.1 (the open-terminal / open-folder routes answer 409 otherwise). */
   /** V6b: `terminal` is true when the in-app terminal can run here (Windows, 127.0.0.1, node-pty loaded); `terminalBash` when Git Bash is installed. For the UI only: the server checks again. */
-  ping: () => request<{ app: string; pid: number; desktop?: boolean; terminal?: boolean; terminalBash?: boolean }>('GET', '/api/ping'),
+  ping: () => request<{ app: string; pid: number; desktop?: boolean; terminal?: boolean; terminalBash?: boolean; terminalShellName?: string }>('GET', '/api/ping'),
   /** V6b: a single-use ticket (10 s) that is the credential of the terminal WebSocket. */
   terminalTicket: () => request<{ ticket: string }>('POST', '/api/terminal/ticket'),
   /** V6: the server starts the terminal / file manager in the repo root; no path is ever sent. */

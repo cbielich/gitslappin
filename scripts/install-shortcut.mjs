@@ -1,4 +1,4 @@
-// Creates GitSlappin.lnk on the Desktop and in the Start Menu (Programs). Windows only.
+// Creates GitSlappin.lnk on the Desktop and in the Start Menu (Programs). On macOS it dispatches to install-shortcut-mac.mjs, which creates ~/Applications/GitSlappin.app instead.
 //   node scripts/install-shortcut.mjs --dry-run [--repo <path>]   prints the plan as JSON and writes nothing
 //   node scripts/install-shortcut.mjs [--repo <path>]             writes the two shortcuts
 // An existing GitSlappin.lnk is replaced only when its WorkingDirectory is this repo (compared without regard to letter case);
@@ -74,7 +74,8 @@ const WRITE_SCRIPT = [
   '$s.Save()',
 ].join(';');
 
-function main(argv) {
+export function main(argv, platform = process.platform) {
+  if (platform === 'darwin') return import('./install-shortcut-mac.mjs').then((m) => m.main(argv));
   const dryRun = argv.includes('--dry-run');
   const i = argv.indexOf('--repo');
   const repo = i >= 0 && argv[i + 1] ? argv[i + 1] : resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -106,7 +107,7 @@ function main(argv) {
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   try {
-    process.exitCode = main(process.argv.slice(2));
+    process.exitCode = await main(process.argv.slice(2));
   } catch (e) {
     console.error(e instanceof Error ? e.message : String(e));
     process.exitCode = 1;

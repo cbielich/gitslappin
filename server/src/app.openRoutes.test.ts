@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { buildApp } from './app';
 import { loadConfig } from './config';
 import { runGit } from './git/runner';
+import { createTerminalHub } from './terminal/hub';
+import { FakeSpawner } from './terminal/testFakes';
 
 /*
  * V6 design "4 Toolbar, menu bar, terminal" + audit security 1, 2, 3. POST /api/repos/:id/open-terminal and POST /api/repos/:id/open-folder (new routes), GET /api/ping gains desktop:boolean.
@@ -733,5 +735,458 @@ describe('GITSLAPPIN_EDITOR configuration', () => {
   it('.env.example documents GITSLAPPIN_EDITOR', () => {
     const text = readFileSync(fileURLToPath(new URL('../../.env.example', import.meta.url)), 'utf8');
     expect(text).toContain('GITSLAPPIN_EDITOR');
+  });
+});
+
+/*
+ * ===================================================================================================================================
+ * macOS Support, P1 (spec "macOS Support.md", Design 1-3): the darwin suite. Plain `it` (not itWin): the platform, the spawn, the exists check and the
+ * lstat are all injected, so it runs on Windows. Nothing real is started, and no real Terminal, Finder, home folder or C:\repos is touched (mkdtemp fixtures).
+ * Contract chosen by the test author for the new buildApp options (spec section 1 names them; the shapes below are mine):
+ *   buildApp(config, { openSpawn, openPlatform, openExists?: (absPath: string) => boolean, openLstat?: (absPath: string) => { mode: number } })
+ *     openExists defaults to fs.existsSync and answers every existence question the open routes ask (Terminal.app, Finder.app, Contents/Info.plist, the editor).
+ *     openLstat defaults to fs.lstatSync and is asked about the absolute file path of a file/open "default" request on darwin.
+ * Expected darwin spawn calls: file is exactly '/usr/bin/open' (a plain string, not path-resolved); args per spec section 1; the options are today's
+ *   (detached true, stdio 'ignore', cwd = repo root, env without GITSLAPPIN_*, unref once) without windowsVerbatimArguments.
+ * UNVERIFIED: the exec-bit refusal (and the deny list) apply to how:'default' only, so 'show' and 'editor' on an executable file are allowed (spec section 3 is
+ *   titled "Default-program deny list"); that a refusal (400) or a 409 does not start the 2 s cooldown (true of the win32 order today, open.ts:66-67 and :128).
+ * ===================================================================================================================================
+ */
+
+const MAC_OPEN_BIN = '/usr/bin/open';
+const MAC_TERMINAL = '/System/Applications/Utilities/Terminal.app';
+const MAC_FINDER = '/System/Library/CoreServices/Finder.app';
+const MAC_VSCODE = '/Applications/Visual Studio Code.app';
+const MAC_RUNS = 'this file type runs as a program';
+const MAC_NORM = (p: string): string => p.replace(/\\/g, '/').toLowerCase();
+
+function makeMacRepo(dirName: string): string {
+  const dir = join(fresh('gitslappin-macroutes'), dirName);
+  mkdirSync(dir);
+  git(dir, ['init', '-q', '-b', 'main']);
+  for (const [k, v] of Object.entries({ 'user.name': 'Test Author', 'user.email': 'author@example.com', 'core.autocrlf': 'false' })) git(dir, ['config', k, v]);
+  for (const [rel, text] of Object.entries({
+    'README.md': '# readme\n',
+    'docs/notes.txt': 'notes\n',
+    'sub dir/with space.txt': 'spaced\n',
+    'bin/run-me.txt': 'has the exec bit in the injected lstat\n',
+    'bin/tool.exe': 'not a program',
+    'tools/launch.command': 'echo not run',
+    'tools/Mixed.CoMmAnD': 'echo not run',
+    'tools/setup.pkg': 'not a package',
+  })) {
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    writeFileSync(join(dir, rel), text);
+  }
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'c1']);
+  return dir;
+}
+
+async function setupMac(
+  o: { platform?: NodeJS.Platform; docker?: boolean; editor?: string; dirName?: string; exists?: string[]; missing?: string[]; existsAll?: boolean; plist?: boolean; throws?: Error } = {},
+) {
+  const dir = makeMacRepo(o.dirName ?? 'repo');
+  const present = [MAC_TERMINAL, MAC_FINDER, ...(o.exists ?? [])].filter((p) => !(o.missing ?? []).includes(p)).map(MAC_NORM);
+  const seenExists: string[] = [];
+  const seenLstat: string[] = [];
+  const modes: Record<string, number> = {}; // repo-relative path -> mode the injected lstat reports (default 0o100644)
+  const openExists = (p: string): boolean => {
+    seenExists.push(p);
+    return o.existsAll === true || present.includes(MAC_NORM(p)) || (o.plist === true && MAC_NORM(p).endsWith('/contents/info.plist'));
+  };
+  const openLstat = (p: string): { mode: number } => {
+    seenLstat.push(p);
+    const hit = Object.entries(modes).find(([rel]) => MAC_NORM(p).endsWith(`/${rel.toLowerCase()}`));
+    return { mode: hit ? hit[1] : 0o100644 };
+  };
+  const config = loadConfig(envFor({ GITSLAPPIN_EDITOR: o.editor ?? '', ...(o.docker ? { GITSLAPPIN_BIND: '0.0.0.0', GITSLAPPIN_TOKEN: TOKEN } : {}) }));
+  const m = mockSpawn(o.throws ? { throws: o.throws } : {});
+  const app = await buildApp(config, { openSpawn: m.spawn, openPlatform: o.platform ?? 'darwin', openExists, openLstat } as never);
+  const open = await app.inject({ method: 'POST', url: '/api/repos/open', headers, payload: { path: dir } });
+  expect(open.statusCode, open.body).toBe(200);
+  const id = (JSON.parse(open.body) as { id: string }).id;
+  return { app, id, dir, modes, seenExists, seenLstat, ...m };
+}
+const macAbs = (dir: string, rel: string): string => resolve(dir, ...rel.split('/'));
+const macOpenFile = (h: { app: App; id: string }, path: string, how: string) => post(h.app, `/api/repos/${h.id}/file/open`, { path, how });
+const macErr = (res: { body: string }): string => String((JSON.parse(res.body) as { error?: unknown }).error ?? '');
+
+describe('darwin: exact spawn plans (plain it, injected platform)', () => {
+  it('open-terminal: /usr/bin/open -a Terminal.app <repo root>, detached, cwd = repo root, no verbatim flag, unref once', async () => {
+    const h = await setupMac();
+    const res = await post(h.app, `/api/repos/${h.id}/open-terminal`);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    const c = h.calls[0]!;
+    expect(c.file).toBe(MAC_OPEN_BIN);
+    expect(c.args).toHaveLength(3);
+    expect(c.args.slice(0, 2)).toEqual(['-a', MAC_TERMINAL]);
+    expect(same(c.args[2]!, h.dir)).toBe(true);
+    const o = c.options as Record<string, unknown>;
+    expect(o.detached).toBe(true);
+    expect(o.stdio).toBe('ignore');
+    expect(same(String(o.cwd), h.dir)).toBe(true);
+    expect(o.windowsVerbatimArguments).toBeFalsy();
+    expect(o.shell).toBeFalsy();
+    expect(h.unref).toHaveBeenCalledTimes(1);
+  });
+
+  it('open-folder: /usr/bin/open -a Finder.app <repo root>', async () => {
+    const h = await setupMac();
+    const res = await post(h.app, `/api/repos/${h.id}/open-folder`);
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    const c = h.calls[0]!;
+    expect(c.file).toBe(MAC_OPEN_BIN);
+    expect(c.args.slice(0, 2)).toEqual(['-a', MAC_FINDER]);
+    expect(c.args).toHaveLength(3);
+    expect(same(c.args[2]!, h.dir)).toBe(true);
+    expect((c.options as Record<string, unknown>).windowsVerbatimArguments).toBeFalsy();
+    expect(same(String(c.options.cwd), h.dir)).toBe(true);
+    expect(h.unref).toHaveBeenCalledTimes(1);
+  });
+
+  it('file default: /usr/bin/open <abs> as ONE plain argument (no quotes, a path with a space survives)', async () => {
+    const h = await setupMac();
+    const res = await macOpenFile(h, 'sub dir/with space.txt', 'default');
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    const c = h.calls[0]!;
+    expect(c.file).toBe(MAC_OPEN_BIN);
+    expect(c.args).toHaveLength(1);
+    expect(lc(c.args[0]!)).toBe(lc(macAbs(h.dir, 'sub dir/with space.txt')));
+    expect(c.args[0]).not.toContain('"');
+    const o = c.options as Record<string, unknown>;
+    expect(o.windowsVerbatimArguments).toBeFalsy();
+    expect(o.detached).toBe(true);
+    expect(o.stdio).toBe('ignore');
+    expect(same(String(o.cwd), h.dir)).toBe(true);
+    expect(h.unref).toHaveBeenCalledTimes(1);
+  });
+
+  it('file show: /usr/bin/open -R <abs> (two arguments, the path unquoted)', async () => {
+    const h = await setupMac();
+    const res = await macOpenFile(h, 'sub dir/with space.txt', 'show');
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    const c = h.calls[0]!;
+    expect(c.file).toBe(MAC_OPEN_BIN);
+    expect(c.args).toHaveLength(2);
+    expect(c.args[0]).toBe('-R');
+    expect(lc(c.args[1]!)).toBe(lc(macAbs(h.dir, 'sub dir/with space.txt')));
+    expect(c.args[1]).not.toContain('"');
+    expect((c.options as Record<string, unknown>).windowsVerbatimArguments).toBeFalsy();
+    expect(h.unref).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['open-terminal', 'open-folder'])('%s: no GITSLAPPIN_* key reaches the started program; the rest of the environment does', async (route) => {
+    process.env.GITSLAPPIN_TOKEN = TOKEN;
+    process.env.GITSLAPPIN_TEST_EXTRA = 'leak-extra';
+    try {
+      const h = await setupMac();
+      expect((await post(h.app, `/api/repos/${h.id}/${route}`)).statusCode).toBe(200);
+      const env = h.calls[0]!.options.env;
+      expect(Object.keys(env).filter((k) => /^GITSLAPPIN_/i.test(k))).toEqual([]);
+      expect(Object.values(env).join('\n')).not.toContain(TOKEN);
+      expect(Object.values(env).join('\n')).not.toContain('leak-extra');
+      expect(Object.keys(env).some((k) => k.toLowerCase() === 'path')).toBe(true);
+    } finally {
+      delete process.env.GITSLAPPIN_TEST_EXTRA;
+      delete process.env.GITSLAPPIN_TOKEN;
+    }
+  });
+
+  it('a rapid repeat is 429 without a second spawn (cooldown unchanged on darwin)', async () => {
+    const h = await setupMac();
+    const url = `/api/repos/${h.id}/open-terminal`;
+    expect((await post(h.app, url)).statusCode).toBe(200);
+    const again = await post(h.app, url);
+    expect(again.statusCode).toBe(429);
+    expect(macErr(again)).toBe('Too many requests.');
+    expect(h.calls).toHaveLength(1);
+  });
+});
+
+describe('darwin: 409 when Terminal.app or Finder.app is missing', () => {
+  it('open-terminal with Terminal.app missing: 409 "Not available on this server.", nothing spawned, Terminal.app was checked; open-folder still works', async () => {
+    const h = await setupMac({ missing: [MAC_TERMINAL] });
+    const res = await post(h.app, `/api/repos/${h.id}/open-terminal`);
+    expect(res.statusCode).toBe(409);
+    expect(macErr(res)).toBe('Not available on this server.');
+    expect(h.calls).toHaveLength(0);
+    expect(h.seenExists.map(MAC_NORM)).toContain(MAC_NORM(MAC_TERMINAL)); // the code path ran
+    const folder = await post(h.app, `/api/repos/${h.id}/open-folder`); // control (a 409 takes no cooldown)
+    expect(folder.statusCode, folder.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('open-folder with Finder.app missing: 409 "Not available on this server.", nothing spawned, Finder.app was checked; open-terminal still works', async () => {
+    const h = await setupMac({ missing: [MAC_FINDER] });
+    const res = await post(h.app, `/api/repos/${h.id}/open-folder`);
+    expect(res.statusCode).toBe(409);
+    expect(macErr(res)).toBe('Not available on this server.');
+    expect(h.calls).toHaveLength(0);
+    expect(h.seenExists.map(MAC_NORM)).toContain(MAC_NORM(MAC_FINDER));
+    const term = await post(h.app, `/api/repos/${h.id}/open-terminal`);
+    expect(term.statusCode, term.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+  });
+});
+
+describe('darwin: a bundle-shaped repo root', () => {
+  it('root named *.app: open-terminal is 409 "Not available on this server." (no spawn), open-folder is /usr/bin/open -R <root>', async () => {
+    const h = await setupMac({ dirName: 'Fixture.app' });
+    const term = await post(h.app, `/api/repos/${h.id}/open-terminal`);
+    expect(term.statusCode).toBe(409);
+    expect(macErr(term)).toBe('Not available on this server.');
+    expect(h.calls).toHaveLength(0);
+    const folder = await post(h.app, `/api/repos/${h.id}/open-folder`);
+    expect(folder.statusCode, folder.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    const c = h.calls[0]!;
+    expect(c.file).toBe(MAC_OPEN_BIN);
+    expect(c.args).toHaveLength(2);
+    expect(c.args[0]).toBe('-R');
+    expect(same(c.args[1]!, h.dir)).toBe(true);
+  });
+
+  it('a root that holds Contents/Info.plist is bundle-shaped too (the injected exists was asked about it)', async () => {
+    const h = await setupMac({ plist: true });
+    const term = await post(h.app, `/api/repos/${h.id}/open-terminal`);
+    expect(term.statusCode).toBe(409);
+    expect(macErr(term)).toBe('Not available on this server.');
+    expect(h.calls).toHaveLength(0);
+    expect(h.seenExists.some((p) => MAC_NORM(p).endsWith('/contents/info.plist'))).toBe(true); // the code path ran
+    const folder = await post(h.app, `/api/repos/${h.id}/open-folder`);
+    expect(folder.statusCode, folder.body).toBe(200);
+    expect(h.calls[0]!.args[0]).toBe('-R');
+    expect(same(h.calls[0]!.args[1]!, h.dir)).toBe(true);
+  });
+
+  it('control: an ordinary root is not bundle-shaped (terminal and folder use the -a plans)', async () => {
+    const h = await setupMac();
+    expect((await post(h.app, `/api/repos/${h.id}/open-folder`)).statusCode).toBe(200);
+    expect(h.calls[0]!.args.slice(0, 2)).toEqual(['-a', MAC_FINDER]);
+  });
+});
+
+describe('darwin: executable files and the default-program deny list follow the injected platform', () => {
+  it.each([0o100755, 0o100700, 0o100010, 0o100001])('default on a file with mode %o in the injected lstat: 400 "Failed to open run-me.txt: this file type runs as a program", nothing spawned', async (mode) => {
+    const h = await setupMac();
+    h.modes['bin/run-me.txt'] = mode;
+    const res = await macOpenFile(h, 'bin/run-me.txt', 'default');
+    expect(res.statusCode, res.body).toBe(400);
+    expect(macErr(res)).toBe(`Failed to open run-me.txt: ${MAC_RUNS}`);
+    expect(h.calls).toHaveLength(0);
+    expect(h.seenLstat.some((p) => MAC_NORM(p).endsWith('/bin/run-me.txt'))).toBe(true); // the lstat check ran, on the absolute path
+    h.modes['bin/run-me.txt'] = 0o100644; // control: the same file without the exec bit is opened
+    const ok = await macOpenFile(h, 'bin/run-me.txt', 'default');
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    expect(lc(h.calls[0]!.args[0]!)).toBe(lc(macAbs(h.dir, 'bin/run-me.txt')));
+  });
+
+  it('show on the same executable file is allowed (the refusal is only for "default")', async () => {
+    const h = await setupMac();
+    h.modes['bin/run-me.txt'] = 0o100755;
+    const res = await macOpenFile(h, 'bin/run-me.txt', 'show');
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls[0]!.args[0]).toBe('-R');
+  });
+
+  it.each([
+    ['tools/launch.command', 'launch.command'],
+    ['tools/Mixed.CoMmAnD', 'Mixed.CoMmAnD'],
+    ['tools/setup.pkg', 'setup.pkg'],
+    ['bin/tool.exe', 'tool.exe'],
+  ])('default on %s is refused on darwin with the section 3 wording and nothing is spawned (the deny list follows opts.platform, not process.platform)', async (path, name) => {
+    const h = await setupMac();
+    const res = await macOpenFile(h, path, 'default');
+    expect(res.statusCode, res.body).toBe(400);
+    expect(macErr(res)).toBe(`Failed to open ${name}: ${MAC_RUNS}`);
+    expect(h.calls).toHaveLength(0);
+    const ok = await macOpenFile(h, 'docs/notes.txt', 'default'); // control: the same app opens an ordinary file (a refusal takes no cooldown)
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+  });
+
+  it('the same program-type files are still openable with show on darwin', async () => {
+    const h = await setupMac();
+    const res = await macOpenFile(h, 'tools/launch.command', 'show');
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls[0]!.args[0]).toBe('-R');
+  });
+
+  itWin('control for "follows opts.platform": on win32 the same .command file is NOT in the deny list and is opened', async () => {
+    const h = await setupMac({ platform: 'win32', existsAll: true });
+    const res = await macOpenFile(h, 'tools/launch.command', 'default');
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]!.args[0]).toMatch(/launch\.command"$/);
+  });
+});
+
+describe('darwin: external editor (resolveEditorMac through file/open how:"editor")', () => {
+  it('no editor configured: VS Code from /Applications, started as open -a <bundle> <abs>', async () => {
+    const h = await setupMac({ exists: [MAC_VSCODE] });
+    const res = await macOpenFile(h, 'docs/notes.txt', 'editor');
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls).toHaveLength(1);
+    const c = h.calls[0]!;
+    expect(c.file).toBe(MAC_OPEN_BIN);
+    expect(c.args).toHaveLength(3);
+    expect(c.args.slice(0, 2)).toEqual(['-a', MAC_VSCODE]);
+    expect(lc(c.args[2]!)).toBe(lc(macAbs(h.dir, 'docs/notes.txt')));
+    expect((c.options as Record<string, unknown>).windowsVerbatimArguments).toBeFalsy();
+    expect(h.unref).toHaveBeenCalledTimes(1);
+  });
+
+  it('GITSLAPPIN_EDITOR = an absolute existing .app: open -a <app> <abs>', async () => {
+    const app = '/Applications/Sublime Text.app';
+    const h = await setupMac({ editor: app, exists: [app] });
+    const res = await macOpenFile(h, 'docs/notes.txt', 'editor');
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.calls[0]!.file).toBe(MAC_OPEN_BIN);
+    expect(h.calls[0]!.args.slice(0, 2)).toEqual(['-a', app]);
+    expect(lc(h.calls[0]!.args[2]!)).toBe(lc(macAbs(h.dir, 'docs/notes.txt')));
+  });
+
+  it('a configured editor that does not exist: 409 "The configured external editor was not found", nothing spawned', async () => {
+    const h = await setupMac({ editor: '/Applications/Missing.app' });
+    const res = await macOpenFile(h, 'docs/notes.txt', 'editor');
+    expect(res.statusCode).toBe(409);
+    expect(macErr(res)).toContain('The configured external editor was not found');
+    expect(h.calls).toHaveLength(0);
+    expect(h.seenExists.map(MAC_NORM)).toContain('/applications/missing.app'); // the code path ran
+  });
+
+  it('a relative or bare editor name is refused with the new text and nothing is spawned, even when everything "exists"', async () => {
+    const h = await setupMac({ editor: 'subl', existsAll: true });
+    const res = await macOpenFile(h, 'docs/notes.txt', 'editor');
+    expect(res.statusCode).toBe(409);
+    expect(macErr(res)).toBe('The configured external editor must be the absolute path of an app or program.');
+    expect(h.calls).toHaveLength(0);
+  });
+});
+
+describe('darwin: the desktop gate (409 before anything else, computed from the server\'s own facts)', () => {
+  const GATED: Array<[string, Record<string, unknown> | undefined]> = [
+    ['open-terminal', undefined],
+    ['open-folder', undefined],
+    ['file/open', { path: 'docs/notes.txt', how: 'show' }],
+    ['file/difftool', { sha: 'a'.repeat(40), path: 'docs/notes.txt' }],
+  ];
+
+  it.each(GATED)('%s: bound to 0.0.0.0 (Docker) on darwin is 409 and spawns nothing, whatever the client claims', async (route, body) => {
+    const h = await setupMac({ docker: true, platform: 'darwin' });
+    const res = await post(h.app, `/api/repos/${h.id}/${route}`, { ...(body ?? {}), desktop: true, platform: 'darwin', bind: '127.0.0.1' });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(typeof JSON.parse(res.body).error).toBe('string');
+    expect(h.calls).toHaveLength(0);
+  });
+
+  it.each(GATED)('%s: platform linux is 409 and spawns nothing even when every program "exists"; the same request on darwin is accepted', async (route, body) => {
+    const lin = await setupMac({ platform: 'linux', existsAll: true });
+    const res = await post(lin.app, `/api/repos/${lin.id}/${route}`, { ...(body ?? {}), desktop: true, platform: 'darwin' });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(lin.calls).toHaveLength(0);
+    if (route === 'file/difftool') return; // the difftool is run through the injected runner, not the spawn; the 409 above is the gate
+    const dar = await setupMac({ platform: 'darwin' }); // control: the route exists and a darwin desktop accepts it
+    const ok = await post(dar.app, `/api/repos/${dar.id}/${route}`, body);
+    expect(ok.statusCode, ok.body).toBe(200);
+    expect(dar.calls).toHaveLength(1);
+  });
+
+  it('GET /api/ping: desktop is true on darwin + 127.0.0.1, false on darwin + 0.0.0.0 and on linux; app and pid are kept', async () => {
+    const dar = await setupMac({ platform: 'darwin' });
+    const a = JSON.parse((await dar.app.inject({ method: 'GET', url: '/api/ping', headers })).body);
+    expect(a.app).toBe('gitslappin');
+    expect(typeof a.pid).toBe('number');
+    expect(a.desktop).toBe(true);
+    const dock = await setupMac({ platform: 'darwin', docker: true });
+    expect(JSON.parse((await dock.app.inject({ method: 'GET', url: '/api/ping', headers })).body).desktop).toBe(false);
+    const lin = await setupMac({ platform: 'linux' });
+    expect(JSON.parse((await lin.app.inject({ method: 'GET', url: '/api/ping', headers })).body).desktop).toBe(false);
+  });
+
+  it('file/difftool is accepted on darwin + 127.0.0.1 just as on win32: 200 and git difftool is run once through the injected runner', async () => {
+    const h = await setupFiles({ platform: 'darwin' });
+    const res = await post(h.app, `/api/repos/${h.id}/${DIFF}`, { sha: h.fx.c2, path: 'docs/notes.txt' });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(h.runner.calls).toHaveLength(1);
+    const { args, opts } = h.runner.calls[0]!;
+    expect(args).toContain('difftool');
+    expect(args).toContain(h.fx.c2);
+    expect(args.slice(-2)).toEqual(['--', 'docs/notes.txt']);
+    expect(same(opts.cwd, h.fx.dir)).toBe(true);
+    expect(h.calls).toHaveLength(0); // the difftool never goes through the open spawn
+  });
+
+  it('unknown repo is 404 and a bad token is 403 on darwin too (order unchanged), nothing spawned', async () => {
+    const h = await setupMac();
+    expect((await post(h.app, `/api/repos/${'f'.repeat(16)}/open-terminal`)).statusCode).toBe(404);
+    expect((await post(h.app, `/api/repos/${h.id}/open-terminal`, undefined, { host: headers.host, 'x-gitslappin-token': 'wrong' })).statusCode).toBe(403);
+    expect(h.calls).toHaveLength(0);
+  });
+});
+
+/*
+ * macOS support P2 (spec Design 4): GET /api/ping adds terminalShellName (the basename of the unix shell the in-app terminal will start, e.g. "zsh")
+ * on darwin only; the win32 body has no such key. The hub is injected (buildApp opts.terminalHub) with fake deps, so no shell or pty is touched.
+ */
+describe('darwin: GET /api/ping terminalShellName (macOS support P2)', () => {
+  function pingHub(platform: string, shell?: string) {
+    return createTerminalHub({
+      spawnPty: new FakeSpawner().spawn as never,
+      platform,
+      bind: '127.0.0.1',
+      port: PORT,
+      shellExists: () => true,
+      now: () => Date.now(),
+      rootOf: () => undefined,
+      env: shell !== undefined ? { SHELL: shell } : {},
+      systemRoot: 'C:\\Windows',
+      programFiles: 'C:\\Program Files',
+      runTaskkill: () => undefined,
+      etcShells: () => ['/bin/bash', '/bin/zsh'],
+      killGroup: () => undefined,
+    } as never);
+  }
+  async function ping(platform: string, shell?: string): Promise<Record<string, unknown>> {
+    const app = await buildApp(loadConfig(envFor()), { terminalHub: pingHub(platform, shell), openPlatform: platform as NodeJS.Platform });
+    const res = await app.inject({ method: 'GET', url: '/api/ping', headers });
+    expect(res.statusCode).toBe(200);
+    return JSON.parse(res.body) as Record<string, unknown>;
+  }
+
+  it('darwin with SHELL=/bin/zsh: terminal is true and terminalShellName is "zsh"; app and pid are kept', async () => {
+    const b = await ping('darwin', '/bin/zsh');
+    expect(b.terminal).toBe(true);
+    expect(b.terminalShellName).toBe('zsh');
+    expect(b.app).toBe('gitslappin');
+    expect(typeof b.pid).toBe('number');
+  });
+
+  it('darwin with SHELL=/bin/bash (listed): terminalShellName is "bash"; with no SHELL it falls back to "zsh"', async () => {
+    expect((await ping('darwin', '/bin/bash')).terminalShellName).toBe('bash');
+    expect((await ping('darwin')).terminalShellName).toBe('zsh');
+  });
+
+  it('darwin never reports the Git Bash choice: terminalBash is false', async () => {
+    expect((await ping('darwin', '/bin/zsh')).terminalBash).toBe(false);
+  });
+
+  it('win32 body has no terminalShellName key (terminal and terminalBash as before)', async () => {
+    const b = await ping('win32');
+    expect(b.terminal).toBe(true); // the hub is available, so the missing key is not an unavailable-hub artifact
+    expect(b.terminalBash).toBe(true);
+    expect('terminalShellName' in b).toBe(false);
+  });
+
+  it('linux body has no terminalShellName key', async () => {
+    const b = await ping('linux', '/bin/zsh');
+    expect(b.terminal).toBe(false);
+    expect('terminalShellName' in b).toBe(false);
   });
 });

@@ -3,9 +3,12 @@ import { X } from 'lucide-react';
 import type { TerminalCursor, TerminalShell, Theme } from '@gitslappin/shared';
 import { api } from '../api';
 import { announceAutoFetchMinutes } from '../lib/autoFetchPref';
+import { showTerminalShellChoice } from '../lib/terminalShell';
 import { pushOverlay } from '../lib/shortcuts';
 
 interface Props {
+  /** macOS: the unix shell the server starts (from /api/ping); undefined on Windows. */
+  terminalShellName?: string;
   theme: Theme;
   onTheme: (t: Theme) => void;
   onClose: () => void;
@@ -39,7 +42,7 @@ const CURSORS: Array<{ id: TerminalCursor; label: string }> = [
 ];
 
 /** The Preferences screen (Esc or the close button closes it). */
-export function Preferences({ theme, onTheme, onClose }: Props) {
+export function Preferences({ terminalShellName, theme, onTheme, onClose }: Props) {
   useEffect(() => pushOverlay(onClose), [onClose]);
   const [saved, setSaved] = useState(1);
   const savedRef = useRef(-1);
@@ -144,6 +147,7 @@ export function Preferences({ theme, onTheme, onClose }: Props) {
       {page === 'terminal' && (
         <section className="preferences-section" data-testid="preferences-section-terminal">
           <h2 className="preferences-section-title">{TERMINAL.title}</h2>
+          {showTerminalShellChoice(terminalShellName) && (
           <div className="preferences-row">
             <label className="preferences-label" htmlFor="pref-terminal-shell">
               {TERMINAL.shell}
@@ -164,6 +168,7 @@ export function Preferences({ theme, onTheme, onClose }: Props) {
               {(bash || shell === 'bash') && <option value="bash">Git Bash</option>}
             </select>
           </div>
+          )}
           <p className="preferences-help">{TERMINAL.help}</p>
           <div className="preferences-row">
             <label className="preferences-label" htmlFor="pref-terminal-font-size">

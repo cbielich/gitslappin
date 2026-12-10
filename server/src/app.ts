@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import type { RepoInfo, TabsState } from '@gitslappin/shared';
@@ -52,7 +52,7 @@ const CSP =
 
 export async function buildApp(
   config: Config,
-  opts: { tracker?: Pick<AutoExit, 'connect'>; drives?: string[]; cloneVersionProblem?: () => Promise<string | null>; cloneImpl?: typeof cloneRepo; openSpawn?: OpenSpawn; openPlatform?: NodeJS.Platform; terminalHub?: TerminalHub; maxCaptureBytes?: number; difftoolRunner?: DifftoolRunner } = {},
+  opts: { tracker?: Pick<AutoExit, 'connect'>; drives?: string[]; cloneVersionProblem?: () => Promise<string | null>; cloneImpl?: typeof cloneRepo; openSpawn?: OpenSpawn; openPlatform?: NodeJS.Platform; openExists?: (absPath: string) => boolean; openLstat?: (absPath: string) => { mode: number }; terminalHub?: TerminalHub; maxCaptureBytes?: number; difftoolRunner?: DifftoolRunner } = {},
 ): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   setLogToken(config.token);
@@ -152,10 +152,15 @@ export async function buildApp(
     bind: config.bind,
     platform: openPlatform,
     spawn: opts.openSpawn ?? (spawn as OpenSpawn),
+    exists: opts.openExists ?? existsSync,
+    lstat: opts.openLstat ?? ((p) => lstatSync(p)),
     editor: config.editor ?? '',
     ...(opts.difftoolRunner ? { difftoolRunner: opts.difftoolRunner } : {}),
   });
-  registerSystemRoutes(app, opts.tracker ?? { connect: () => () => undefined }, () => isDesktop(config.bind, openPlatform), () => ({ terminal: terminalHub.available(), terminalBash: terminalHub.bashAvailable() }));
+  registerSystemRoutes(app, opts.tracker ?? { connect: () => () => undefined }, () => isDesktop(config.bind, openPlatform), () => {
+    const terminalShellName = terminalHub.shellName();
+    return { terminal: terminalHub.available(), terminalBash: terminalHub.bashAvailable(), ...(terminalShellName !== undefined ? { terminalShellName } : {}) };
+  });
 
   if (existsSync(config.clientDist)) {
     await app.register(fastifyStatic, { root: config.clientDist });

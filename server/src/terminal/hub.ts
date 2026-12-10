@@ -51,6 +51,10 @@ export interface TerminalHubDeps {
   systemRoot: string;
   programFiles: string;
   runTaskkill: (file: string, args: string[]) => void;
+  /** The lines of /etc/shells (non-comment); read only on darwin. */
+  etcShells: () => string[];
+  /** darwin: SIGKILL the shell's process group (real.ts wires safeGroupKill); win32 never calls it. */
+  killGroup: (pid: number) => void;
 }
 
 export type TicketResult = { ok: true; ticket: string } | { ok: false; status: 409 | 429 };
@@ -60,6 +64,8 @@ export interface TerminalHub {
   available(): boolean;
   /** Git Bash is installed (for the Default In-App Terminal choice; the UI only). */
   bashAvailable(): boolean;
+  /** darwin only: the basename of the unix shell a terminal will start (e.g. 'zsh'); undefined on every other platform. For the UI only. */
+  shellName(): string | undefined;
   issueTicket(): TicketResult;
   acceptUpgrade(a: { ticket: unknown; origin: string | undefined; host: string | undefined }): UpgradeResult;
   ticketCount(): number;
@@ -90,6 +96,13 @@ const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFin
 const REMOVED_ENV = /^(GITSLAPPIN_|GIT_CONFIG_)/i;
 const REMOVED_GIT = /^(GIT_DIR|GIT_WORK_TREE|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT)$/i;
 
+/** process.kill(-pid) signals a whole group, so refuse any pid that could hit the wrong one (0, 1, the server's own, a non-integer). */
+const groupPidOk = (pid: number): boolean => Number.isInteger(pid) && pid > 1 && pid !== process.pid;
+export function safeGroupKill(pid: number, kill: (pid: number, signal: NodeJS.Signals) => void): void {
+  if (!groupPidOk(pid)) return;
+  kill(-pid, 'SIGKILL');
+}
+
 export function createTerminalHub(deps: TerminalHubDeps): TerminalHub {
   const tickets = new Map<string, number>();
   const socks = new Set<Sock>();
@@ -100,7 +113,17 @@ export function createTerminalHub(deps: TerminalHubDeps): TerminalHub {
   const bashExe = (): string => `${deps.programFiles}\\Git\\bin\\bash.exe`;
   const taskkillExe = (): string => `${deps.systemRoot}\\System32\\taskkill.exe`;
 
-  const available = (): boolean => deps.platform === 'win32' && deps.bind === '127.0.0.1' && deps.spawnPty !== null && deps.shellExists(psExe());
+  /** darwin: $SHELL when it is absolute, listed in /etc/shells and present; otherwise /bin/zsh. */
+  const unixShell = (): string => {
+    const s = deps.env.SHELL;
+    if (isStr(s) && s.startsWith('/') && deps.etcShells().includes(s) && deps.shellExists(s)) return s;
+    return '/bin/zsh';
+  };
+
+  const available = (): boolean =>
+    deps.platform === 'darwin'
+      ? deps.bind === '127.0.0.1' && deps.spawnPty !== null && deps.shellExists(unixShell())
+      : deps.platform === 'win32' && deps.bind === '127.0.0.1' && deps.spawnPty !== null && deps.shellExists(psExe());
 
   function prune(): void {
     const t = deps.now();
@@ -166,6 +189,12 @@ export function createTerminalHub(deps: TerminalHubDeps): TerminalHub {
    * only for a session whose exit event has not fired (audit 2: a freed PID may belong to someone else). */
   function killSession(sess: Session): void {
     if (!forget(sess)) return;
+    if (deps.platform === 'darwin') {
+      const pid = sess.pty.pid;
+      if (groupPidOk(pid)) safe(() => deps.killGroup(pid));
+      safe(() => sess.pty.kill());
+      return;
+    }
     safe(() => deps.runTaskkill(taskkillExe(), ['/T', '/F', '/PID', String(sess.pty.pid)]));
     safe(() => sess.pty.kill());
   }
@@ -198,8 +227,9 @@ export function createTerminalHub(deps: TerminalHubDeps): TerminalHub {
     if (shell !== 'powershell' && shell !== 'bash') return fail(400);
     const root = deps.rootOf(f.repoId as string);
     if (typeof root !== 'string' || root === '') return fail(404);
-    const file = shell === 'bash' ? bashExe() : psExe();
-    if (shell === 'bash' && !deps.shellExists(file)) return fail(409);
+    const mac = deps.platform === 'darwin';
+    const file = mac ? unixShell() : shell === 'bash' ? bashExe() : psExe();
+    if (!mac && shell === 'bash' && !deps.shellExists(file)) return fail(409);
     let total = 0;
     let perRepo = 0;
     for (const x of socks) {
@@ -213,7 +243,9 @@ export function createTerminalHub(deps: TerminalHubDeps): TerminalHub {
     const rows = isNum(f.rows) ? clamp(f.rows, 1, 200) : 24;
     let pty: PtyLike;
     try {
-      pty = (deps.spawnPty as SpawnPty)(file, shell === 'bash' ? ['--login', '-i'] : ['-NoLogo'], { name: 'xterm-256color', cols, rows, cwd: root, env: childEnv(), useConptyDll: true });
+      pty = mac
+        ? (deps.spawnPty as SpawnPty)(file, ['-l'], { name: 'xterm-256color', cols, rows, cwd: root, env: childEnv() })
+        : (deps.spawnPty as SpawnPty)(file, shell === 'bash' ? ['--login', '-i'] : ['-NoLogo'], { name: 'xterm-256color', cols, rows, cwd: root, env: childEnv(), useConptyDll: true });
     } catch {
       return fail(500);
     }
@@ -279,7 +311,12 @@ export function createTerminalHub(deps: TerminalHubDeps): TerminalHub {
 
   return {
     available,
-    bashAvailable: () => available() && deps.shellExists(bashExe()),
+    bashAvailable: () => deps.platform === 'win32' && available() && deps.shellExists(bashExe()),
+    shellName: () => {
+      if (deps.platform !== 'darwin') return undefined;
+      const sh = unixShell();
+      return sh.slice(sh.lastIndexOf('/') + 1);
+    },
 
     issueTicket() {
       if (!available()) return { ok: false, status: 409 };

@@ -59,6 +59,10 @@ export interface FsListerOptions {
   pathMap?: PathPair[];
   /** Native mode: the fixed drives found at startup, like `C:`. */
   drives?: string[];
+  /** Only startFolder() reads this. Default process.platform. */
+  platform?: string;
+  /** Only startFolder() reads this. Default os.homedir(). */
+  home?: string;
 }
 
 const win = process.platform === 'win32';
@@ -147,6 +151,11 @@ export function createFsLister(opts: FsListerOptions): { list(path?: string): Pr
 
   function startFolder(): string {
     if (rootsMode) return opts.roots[0] ?? homedir();
+    if ((opts.platform ?? process.platform) === 'darwin') {
+      const home = opts.home ?? homedir();
+      const repos = join(home, 'repos');
+      return existsSync(repos) ? repos : home;
+    }
     return existsSync('C:\\repos') ? 'C:\\repos' : homedir();
   }
 

@@ -1,14 +1,23 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { join, posix } from 'node:path';
 
 /*
  * The app window (phase 12): the first browser found, in this order: Edge (x86, then x64), then Chrome (Program Files,
  * x86, LOCALAPPDATA). Opened with --app and a profile folder of its own inside the data folder. Spawned detached.
  */
 
-/** The places to look, in order. Windows only. */
-export function browserCandidates(env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): string[] {
+type SpawnFn = (cmd: string, args: string[], opts: { detached: boolean; stdio: 'ignore' }) => { on(ev: 'error', fn: () => void): unknown; unref(): void };
+
+const DARWIN_APPS = ['Microsoft Edge', 'Google Chrome', 'Brave Browser'];
+
+/** The places to look, in order. Windows and macOS; none elsewhere. */
+export function browserCandidates(env: NodeJS.ProcessEnv = process.env, platform: string = process.platform, home: string = homedir()): string[] {
+  if (platform === 'darwin') {
+    const bin = (base: string) => DARWIN_APPS.map((a) => posix.join(base, `${a}.app`, 'Contents', 'MacOS', a));
+    return [...bin('/Applications'), ...bin(posix.join(home, 'Applications'))];
+  }
   if (platform !== 'win32') return [];
   const pf = env.ProgramFiles ?? 'C:\\Program Files';
   const pf86 = env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
@@ -22,8 +31,8 @@ export function browserCandidates(env: NodeJS.ProcessEnv = process.env, platform
   ];
 }
 
-export function pickBrowser(exists: (p: string) => boolean = existsSync, env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): string | null {
-  return browserCandidates(env, platform).find((p) => exists(p)) ?? null;
+export function pickBrowser(exists: (p: string) => boolean = existsSync, env: NodeJS.ProcessEnv = process.env, platform: string = process.platform, home: string = homedir()): string | null {
+  return browserCandidates(env, platform, home).find((p) => exists(p)) ?? null;
 }
 
 export function windowArgs(url: string, dataDir: string): string[] {
@@ -31,10 +40,20 @@ export function windowArgs(url: string, dataDir: string): string[] {
 }
 
 /** Opens the window. false when there is no browser to open it with (the caller then prints the URL). */
-export function launchWindow(url: string, dataDir: string, browser: string | null = pickBrowser()): boolean {
-  if (!browser) return false;
+export function launchWindow(
+  url: string,
+  dataDir: string,
+  deps: { platform?: string; home?: string; env?: NodeJS.ProcessEnv; exists?: (p: string) => boolean; spawn?: SpawnFn } = {},
+): boolean {
+  const platform = deps.platform ?? process.platform;
+  const browser = pickBrowser(deps.exists ?? existsSync, deps.env ?? process.env, platform, deps.home ?? homedir());
+  // macOS with no supported browser: the default browser opens the URL (a normal tab, not an app window).
+  if (!browser && platform !== 'darwin') return false;
+  const run: SpawnFn = deps.spawn ?? spawn;
   try {
-    const child = spawn(browser, windowArgs(url, dataDir), { detached: true, stdio: 'ignore' });
+    const child = browser
+      ? run(browser, windowArgs(url, dataDir), { detached: true, stdio: 'ignore' })
+      : run('/usr/bin/open', [url], { detached: true, stdio: 'ignore' });
     child.on('error', () => undefined);
     child.unref();
     return true;

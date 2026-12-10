@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCommandLog } from '../git/commandLog';
 import { pendingCount } from '../git/queue';
-import { createTerminalHub, TERMINAL_MAX_PAYLOAD } from './hub';
+import { createTerminalHub, safeGroupKill, TERMINAL_MAX_PAYLOAD } from './hub';
 import { FakeSpawner, FakeWs } from './testFakes';
 
 /*
@@ -105,7 +105,7 @@ afterEach(() => {
 describe('gating: 409 on the server for every ticket and every open', () => {
   const gates: Array<[string, Record<string, unknown>]> = [
     ['not win32', { platform: 'linux' }],
-    ['darwin', { platform: 'darwin' }],
+    ['freebsd', { platform: 'freebsd' }], // was 'darwin' until macOS support (spec "macOS Support" P2): darwin is now a supported terminal platform
     ['bound to 0.0.0.0 (Docker)', { bind: '0.0.0.0' }],
     ['pty module not loaded', { spawnPty: null }],
     ['shell exe missing', { shellExists: () => false }],
@@ -835,5 +835,257 @@ describe('what the terminal never touches or logs', () => {
     expect(raw).not.toMatch(/[A-Za-z]:\\/);
     expect(raw).not.toContain('powershell');
     for (const f of ws.framesOf('error')) expect(typeof f.code).toBe('number');
+  });
+});
+
+/*
+ * macOS support, phase P2 (spec "macOS Support" Design 4). CONTRACT the builder implements:
+ *   createTerminalHub deps gain  etcShells: () => string[]   // the lines of /etc/shells; read only on darwin
+ *                                killGroup: (pid: number) => void   // wired in real.ts to safeGroupKill(pid, process.kill); win32 never calls it
+ *   hub.ts exports  safeGroupKill(pid: number, kill: (pid: number, signal: NodeJS.Signals) => void): void
+ *     refuses (calls kill zero times) unless Number.isInteger(pid) && pid > 1 && pid !== process.pid; otherwise kill(-pid, 'SIGKILL').
+ *   The hub applies the same pid test before it calls deps.killGroup (so a bad pid never reaches killGroup), then still calls pty.kill().
+ * Nothing here spawns anything: fake pty, fake etcShells, fake killGroup, injected underlying kill. Fake pids never reach the real process.kill.
+ */
+const MAC_ROOTS: Record<string, string> = { 'repo-a': '/Users/t/repo-a', 'repo-b': '/Users/t/repo-b' };
+const ETC_SHELLS = ['/bin/bash', '/bin/csh', '/bin/dash', '/bin/ksh', '/bin/sh', '/bin/tcsh', '/bin/zsh'];
+
+function makeMac(o: { shell?: string; listed?: string[]; existing?: string[]; over?: Record<string, unknown> } = {}) {
+  const groupKills: number[] = [];
+  const existing = new Set(o.existing ?? ['/bin/zsh', '/bin/bash']);
+  const m = make({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin:/bin', HOME: '/Users/t', GITSLAPPIN_TOKEN: 'secret-token', GIT_DIR: '/other/.git', ...(o.shell !== undefined ? { SHELL: o.shell } : {}) },
+    shellExists: (p: string) => existing.has(p),
+    etcShells: () => o.listed ?? ETC_SHELLS,
+    killGroup: (pid: number) => void groupKills.push(pid),
+    rootOf: (id: string) => MAC_ROOTS[id],
+    ...(o.over ?? {}),
+  });
+  return { ...m, groupKills, existing };
+}
+
+describe('darwin: shell choice and spawn (macOS support P2)', () => {
+  it.each([
+    ['SHELL is absolute, listed in /etc/shells and exists', '/bin/bash', '/bin/bash'],
+    ['SHELL is /bin/zsh and listed', '/bin/zsh', '/bin/zsh'],
+  ])('%s: that shell is spawned with args exactly ["-l"] and cwd = the repo root', (_n, shell, want) => {
+    const m = makeMac({ shell });
+    expect(m.hub.available()).toBe(true);
+    const ws = attach(m);
+    open(ws);
+    expect(ws.framesOf('opened')).toHaveLength(1);
+    const c = m.spawner.calls[0]!;
+    expect(c.file).toBe(want);
+    expect(c.args).toEqual(['-l']);
+    expect(c.opts.cwd).toBe(MAC_ROOTS['repo-a']);
+    expect(c.opts.cols).toBe(100);
+    expect(c.opts.rows).toBe(30);
+    expect(c.opts.name).toBe('xterm-256color');
+  });
+
+  it.each([
+    ['SHELL is not listed in /etc/shells (it exists)', { shell: '/opt/evil/bash', existing: ['/bin/zsh', '/opt/evil/bash'] }],
+    ['SHELL is listed but does not exist', { shell: '/usr/local/bin/fish', listed: [...ETC_SHELLS, '/usr/local/bin/fish'] }],
+    ['SHELL is relative (and "zsh" is listed and exists)', { shell: 'zsh', listed: [...ETC_SHELLS, 'zsh'], existing: ['/bin/zsh', 'zsh'] }],
+    ['SHELL is relative with a path', { shell: './bash', listed: [...ETC_SHELLS, './bash'], existing: ['/bin/zsh', './bash'] }],
+    ['SHELL is empty', { shell: '' }],
+    ['SHELL is unset', {}],
+  ])('%s: falls back to /bin/zsh with ["-l"]', (_n, o) => {
+    const m = makeMac(o);
+    expect(m.hub.available()).toBe(true);
+    const ws = attach(m);
+    open(ws);
+    expect(ws.framesOf('opened')).toHaveLength(1);
+    expect(m.spawner.calls[0]!.file).toBe('/bin/zsh');
+    expect(m.spawner.calls[0]!.args).toEqual(['-l']);
+  });
+
+  it('the spawn options have no useConptyDll key on darwin (win32 still passes useConptyDll: true)', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    open(attach(m));
+    expect('useConptyDll' in m.spawner.calls[0]!.opts).toBe(false);
+    const w = make();
+    open(attach(w));
+    expect((w.spawner.calls[0]!.opts as Record<string, unknown>).useConptyDll).toBe(true);
+    expect(w.spawner.calls[0]!.args).toEqual(['-NoLogo']);
+  });
+
+  it('the env is still filtered on darwin: no GITSLAPPIN_*, no GIT_DIR; PATH and HOME are kept', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    open(attach(m));
+    const env = m.spawner.calls[0]!.opts.env;
+    expect(Object.keys(env).filter((k) => /^GITSLAPPIN_/i.test(k))).toEqual([]);
+    expect(Object.keys(env)).not.toContain('GIT_DIR');
+    expect(env.PATH).toBe('/usr/bin:/bin');
+    expect(env.HOME).toBe('/Users/t');
+  });
+
+  it('the stored Default In-App Terminal values are ignored on darwin: shell "bash" and "powershell" still open the chosen unix shell, never a .exe', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const ws = attach(m);
+    open(ws, 'repo-a', { shell: 'bash' }, 1);
+    open(ws, 'repo-a', { shell: 'powershell' }, 2);
+    expect(errCodes(ws)).toEqual([]);
+    expect(ws.framesOf('opened')).toHaveLength(2);
+    expect(m.spawner.calls.map((c) => c.file)).toEqual(['/bin/zsh', '/bin/zsh']);
+    for (const c of m.spawner.calls) expect(c.file).not.toMatch(/\.exe$/i);
+  });
+
+  it('available() is bind 127.0.0.1 && pty loaded && the chosen shell exists; each missing piece is 409 and spawns nothing', () => {
+    const cases: Array<[string, ReturnType<typeof makeMac>]> = [
+      ['bound to 0.0.0.0', makeMac({ shell: '/bin/zsh', over: { bind: '0.0.0.0' } })],
+      ['pty module not loaded', makeMac({ shell: '/bin/zsh', over: { spawnPty: null } })],
+      ['the fallback /bin/zsh is missing', makeMac({ existing: [] })],
+      ['the chosen /bin/bash is missing and so is /bin/zsh', makeMac({ shell: '/bin/bash', existing: [] })],
+    ];
+    expect(makeMac({ shell: '/bin/zsh' }).hub.available()).toBe(true); // control: same deps otherwise
+    for (const [name, m] of cases) {
+      expect(m.hub.available(), name).toBe(false);
+      expect(m.hub.issueTicket(), name).toEqual({ ok: false, status: 409 });
+      const ws = attach(m);
+      open(ws);
+      expect(errCodes(ws), name).toEqual([409]);
+      expect(m.spawner.calls, name).toHaveLength(0);
+    }
+  });
+
+  it('a ticket is issued and the upgrade accepted on darwin when the gates hold', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const t = m.hub.issueTicket();
+    expect(t.ok).toBe(true);
+    if (t.ok) expect(m.hub.acceptUpgrade({ ticket: t.ticket, ...GOOD })).toEqual({ ok: true });
+  });
+
+  it('bashAvailable() is false on darwin even when a /bin/bash exists (the Git Bash choice is Windows-only)', () => {
+    const m = makeMac({ shell: '/bin/bash', existing: ['/bin/zsh', '/bin/bash'] });
+    expect(m.hub.available()).toBe(true); // the code path ran
+    expect(m.hub.bashAvailable()).toBe(false);
+    expect(make().hub.bashAvailable()).toBe(true); // control: win32 unchanged
+  });
+});
+
+describe('darwin: kill is a process-group kill plus pty.kill, never taskkill (macOS support P2)', () => {
+  const live = (m: ReturnType<typeof makeMac>) => {
+    const ws = attach(m);
+    open(ws);
+    return { ws, id: openedId(ws), pty: m.spawner.ptys[0]! };
+  };
+
+  it('a kill frame calls killGroup exactly once with the pty pid, pty.kill once, and runTaskkill never', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const { ws, id, pty } = live(m);
+    ws.client({ t: 'kill', id });
+    expect(m.groupKills).toEqual([pty.pid]);
+    expect(pty.killed).toBe(1);
+    expect(m.taskkills).toEqual([]);
+  });
+
+  it('closing the socket kills each live session once, and killAll afterwards does not kill them again', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const ws = attach(m);
+    open(ws, 'repo-a', {}, 1);
+    open(ws, 'repo-b', {}, 2);
+    ws.close();
+    expect(m.groupKills.slice().sort()).toEqual(m.spawner.ptys.map((p) => p.pid).sort());
+    expect(m.groupKills).toHaveLength(2);
+    m.hub.killAll();
+    expect(m.groupKills).toHaveLength(2);
+    for (const p of m.spawner.ptys) expect(p.killed).toBe(1);
+  });
+
+  it('killAll kills a live session once', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const { pty } = live(m);
+    m.hub.killAll();
+    expect(m.groupKills).toEqual([pty.pid]);
+    expect(pty.killed).toBe(1);
+  });
+
+  it('a kill frame followed by the socket closing kills the group only once', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const { ws, id } = live(m);
+    ws.client({ t: 'kill', id });
+    ws.close();
+    expect(m.groupKills).toHaveLength(1);
+  });
+
+  it('after the pty already exited, a kill frame, closing the socket and killAll never call killGroup (the pid may belong to someone else)', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const { ws, id, pty } = live(m);
+    pty.emitExit(0);
+    expect(ws.framesOf('exit')).toHaveLength(1); // the exit path ran
+    ws.client({ t: 'kill', id });
+    expect(ws.framesOf('error').map((f) => Number(f.code))).toEqual([404]);
+    ws.close();
+    m.hub.killAll();
+    expect(m.groupKills).toEqual([]);
+    expect(pty.killed).toBe(0);
+  });
+
+  it('a live session next to an exited one: only the live one is group-killed', () => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const ws = attach(m);
+    open(ws, 'repo-a', {}, 1);
+    open(ws, 'repo-b', {}, 2);
+    const [a, b] = m.spawner.ptys as [(typeof m.spawner.ptys)[number], (typeof m.spawner.ptys)[number]];
+    a.emitExit(0);
+    ws.close();
+    expect(m.groupKills).toEqual([b.pid]);
+  });
+
+  it.each([
+    ['pid 0', 0],
+    ['pid 1', 1],
+    ['the server\'s own pid', process.pid],
+  ])('the hub never passes %s to killGroup but still calls pty.kill', (_n, pid) => {
+    const m = makeMac({ shell: '/bin/zsh' });
+    const { ws, id, pty } = live(m);
+    pty.pid = pid;
+    ws.client({ t: 'kill', id });
+    expect(m.groupKills).toEqual([]);
+    expect(pty.killed).toBe(1); // the kill path ran
+  });
+
+  it('win32 is unchanged: taskkill by absolute path, killGroup never called', () => {
+    const groupKills: number[] = [];
+    const m = make({ killGroup: (pid: number) => void groupKills.push(pid), etcShells: () => ['/bin/zsh'] });
+    const ws = attach(m);
+    open(ws);
+    ws.client({ t: 'kill', id: openedId(ws) });
+    expect(m.taskkills).toEqual([[TASKKILL, ['/T', '/F', '/PID', '1000']]]);
+    expect(m.spawner.ptys[0]!.killed).toBe(1);
+    expect(groupKills).toEqual([]);
+  });
+});
+
+describe('safeGroupKill: the guard in front of process.kill(-pid) (macOS support P2)', () => {
+  it.each([
+    ['0', 0],
+    ['1', 1],
+    ['NaN', Number.NaN],
+    ['-5', -5],
+    ['1.5', 1.5],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['the server\'s own pid', process.pid],
+  ])('refuses %s: the underlying kill is called zero times', (_n, pid) => {
+    const kill = vi.fn();
+    safeGroupKill(pid, kill);
+    expect(kill).not.toHaveBeenCalled();
+  });
+
+  it('accepts a normal pid: the underlying kill is called once with (-pid, "SIGKILL")', () => {
+    const kill = vi.fn();
+    safeGroupKill(4242, kill);
+    expect(kill).toHaveBeenCalledTimes(1);
+    expect(kill).toHaveBeenCalledWith(-4242, 'SIGKILL');
+  });
+
+  it('accepts the smallest pid that is allowed (2) and refuses the one below it', () => {
+    const kill = vi.fn();
+    safeGroupKill(1, kill);
+    expect(kill).not.toHaveBeenCalled();
+    safeGroupKill(2, kill);
+    expect(kill).toHaveBeenCalledWith(-2, 'SIGKILL');
   });
 });

@@ -8,6 +8,7 @@ import type { Theme } from '@gitslappin/shared';
 import { api } from '../api';
 import { terminalSocket } from '../lib/terminalSocket';
 import { useTerminalSlot } from '../lib/terminalSlot';
+import { terminalTabLabel } from '../lib/terminalShell';
 import { ConfirmBar } from './ConfirmBar';
 import { ContextMenu } from './menu/ContextMenu';
 import type { MenuEntry } from '../lib/refMenu';
@@ -68,6 +69,8 @@ interface Props {
   /** Every open repository tab; the terminals of a closed tab are killed. null until the tabs are loaded. */
   openRepoIds: string[] | null;
   theme: Theme;
+  /** macOS: the unix shell the server starts (from /api/ping); undefined on Windows. */
+  terminalShellName?: string;
   onError: () => void;
   /** The connection dropped and the running terminals were closed. */
   onLost: () => void;
@@ -88,7 +91,7 @@ const fitSafe = (s: Sess): void => {
  * V6b: the in-app terminal panel. It lives at App level so every repository keeps its own terminals while another tab is shown; only the active
  * repository's panel is visible. Hide keeps the sessions; closing a tab or Kill ends the shell on the server.
  */
-export const TerminalHost = forwardRef<TerminalHostHandle, Props>(function TerminalHost({ repoId, openRepoIds, theme, onError, onLost }, ref) {
+export const TerminalHost = forwardRef<TerminalHostHandle, Props>(function TerminalHost({ repoId, openRepoIds, theme, terminalShellName, onError, onLost }, ref) {
   const slot = useTerminalSlot();
   const [sessions, setSessions] = useState<Sess[]>([]);
   const [shown, setShown] = useState<Record<string, boolean>>({});
@@ -327,7 +330,7 @@ export const TerminalHost = forwardRef<TerminalHostHandle, Props>(function Termi
         <div className="terminal-tabs">
           {mine.map((s) => (
             <div key={s.key} className={`terminal-tab${s.key === activeKey ? ' active' : ''}`} data-testid="terminal-tab" data-active={String(s.key === activeKey)} onClick={() => repoId && setActiveBy((a) => ({ ...a, [repoId]: s.key }))}>
-              <span className="terminal-tab-label">{`${s.shell}.exe`}</span>
+              <span className="terminal-tab-label">{terminalTabLabel(s.shell, terminalShellName)}</span>
               <button
                 className="terminal-icon-btn"
                 data-testid="terminal-tab-close"

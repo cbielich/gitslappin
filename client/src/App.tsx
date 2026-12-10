@@ -40,6 +40,7 @@ export function App() {
   const [keysOpen, setKeysOpen] = useState(false);
   const [tabsListOpen, setTabsListOpen] = useState(false);
   const [desktop, setDesktop] = useState<boolean | null>(null);
+  const [terminalShellName, setTerminalShellName] = useState<string | undefined>(undefined); // macOS: the server names the unix shell it starts (no name on Windows)
   const [terminalOk, setTerminalOk] = useState(false); // V6b: the server says the in-app terminal can run here (the server checks again on every call)
   const termRef = useRef<TerminalHostHandle>(null);
   const [openRequest, setOpenRequest] = useState<{ modal: 'clone' | 'init' } | null>(null);
@@ -49,6 +50,7 @@ export function App() {
       .then((r) => {
         setDesktop(r.desktop === true);
         setTerminalOk(r.terminal === true);
+        setTerminalShellName(r.terminalShellName);
       })
       .catch(() => setDesktop(false));
   }, []);
@@ -248,10 +250,10 @@ export function App() {
       <main className="main">
         {!loaded ? null : openView ? <OpenRepoView onOpened={addTab} request={openRequest} /> : active && <RepoView key={active.id} ref={repoRef} repo={active} onBranchChange={setBranch} onRefs={setRefs} onRemote={setRemote} desktop={desktop === true} />}
       </main>
-      <TerminalHost ref={termRef} repoId={hasRepo ? activeId : null} openRepoIds={loaded ? tabs.map((t) => t.id) : null} theme={theme} onError={() => addToast('Failed to open repo in terminal')} onLost={() => addToast('Terminal connection lost')} />
+      <TerminalHost ref={termRef} terminalShellName={terminalShellName} repoId={hasRepo ? activeId : null} openRepoIds={loaded ? tabs.map((t) => t.id) : null} theme={theme} onError={() => addToast('Failed to open repo in terminal')} onLost={() => addToast('Terminal connection lost')} />
       {logOpen && active && !openView && <ActivityLog repoId={active.id} onClose={() => setLogOpen(false)} />}
       <StatusBar zoom={zoom} logOpen={logOpen} {...(active && !openView ? { onToggleLog: () => setLogOpen((o) => !o) } : {})} />
-      {prefsOpen && <Preferences theme={theme} onTheme={setTheme} onClose={closePrefs} />}
+      {prefsOpen && <Preferences terminalShellName={terminalShellName} theme={theme} onTheme={setTheme} onClose={closePrefs} />}
       {palette && (
         <CommandPalette
           mode={palette}

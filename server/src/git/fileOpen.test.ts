@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_OPEN_DENY, isProgramFileType, resolveEditor } from './fileOpen';
+import { DARWIN_OPEN_DENY, DEFAULT_OPEN_DENY, isProgramFileType, resolveEditor, resolveEditorMac } from './fileOpen';
 
 /*
  * Commit File Menu and Editor, P1 S5 + section 8. Pure unit tests, no disk and no process (the `exists` check is injected).
@@ -177,6 +177,172 @@ describe.skipIf(process.platform !== 'win32')('resolveEditor', () => {
     for (const p of ['notepad', 'notepad.exe', 'tools\\edit.exe', '.\\edit.exe', '..\\edit.exe', 'edit.exe', '\\edit.exe', 'C:edit.exe', 'subl']) {
       const r = resolveEditor(p, env, () => true);
       expect(r.ok, p).toBe(false);
+    }
+  });
+});
+
+/*
+ * ===================================================================================================================================
+ * macOS Support, P1, Design 2 and 3 (spec "macOS Support.md"). All pure, run on Windows (exists is injected, the platform is a parameter).
+ * Contract chosen by the test author (the spec fixes names, inputs and the spawn lines but not the return shapes or the isProgramFileType signature):
+ *   export const DARWIN_OPEN_DENY: readonly string[]                lowercase, each with its leading dot (the 47 extensions of spec section 3)
+ *   export function isProgramFileType(name, pathext?, platform?: NodeJS.Platform): boolean
+ *       platform 'darwin' -> true for DEFAULT_OPEN_DENY or DARWIN_OPEN_DENY (same last-segment / trailing-dot-and-space / lowercase rules as today)
+ *       platform omitted or anything else -> exactly today's behaviour (the 2-argument tests above stay valid). Never reads process.platform.
+ *   export function resolveEditorMac(value: string, home: string, exists: (absPath: string) => boolean):
+ *       { ok: true; file: string; args: string[] } | { ok: false; error: string }
+ *       args = the arguments that go BEFORE the file's absolute path (the route appends the path):
+ *         VS Code or an existing .app  -> { file: '/usr/bin/open', args: ['-a', <bundle>] }
+ *         an existing program file     -> { file: <value>, args: [] }
+ * UNVERIFIED: the isProgramFileType third parameter and the { file, args } result shape are my choice; the spec gives only the spawn lines.
+ * ===================================================================================================================================
+ */
+
+// Spec section 3, verbatim.
+const SPEC_DARWIN_DENY =
+  '.app .command .tool .terminal .term .workflow .action .scpt .scptd .applescript .osa .pkg .mpkg .dmg .xip .webloc .inetloc .fileloc .afploc .ftploc .mailloc .vnc .vncloc .shortcut .prefpane .kext .osax .plugin .bundle .framework .dylib .saver .qlgenerator .mdimporter .mobileconfig .configprofile .zsh .bash .csh .ksh .tcsh .fish .pl .rb .php .lua .tcl .sparseimage .sparsebundle .cdr'.split(
+    ' ',
+  );
+
+describe('DARWIN_OPEN_DENY', () => {
+  it('holds every extension of spec section 3, lowercase with its dot', () => {
+    expect(SPEC_DARWIN_DENY.length).toBe(50); // guards my own copy of the list (47 + .sparseimage .sparsebundle .cdr)
+    for (const ext of SPEC_DARWIN_DENY) expect(DARWIN_OPEN_DENY, ext).toContain(ext);
+    for (const ext of DARWIN_OPEN_DENY) expect(ext).toBe(ext.toLowerCase());
+  });
+});
+
+describe('isProgramFileType on darwin (the platform is a parameter, never process.platform)', () => {
+  it.each(SPEC_DARWIN_DENY)('refuses %s: plain, nested, upper case, trailing dot, trailing space', (ext) => {
+    expect(isProgramFileType(`file${ext}`, '', 'darwin')).toBe(true);
+    expect(isProgramFileType(`some/dir/file${ext}`, '', 'darwin')).toBe(true);
+    expect(isProgramFileType(`dir/FILE${ext.toUpperCase()}`, '', 'darwin')).toBe(true);
+    expect(isProgramFileType(`Mixed${ext[0]}${ext.slice(1, 2).toUpperCase()}${ext.slice(2)}`, '', 'darwin')).toBe(true);
+    expect(isProgramFileType(`file${ext}.`, '', 'darwin')).toBe(true);
+    expect(isProgramFileType(`file${ext}..`, '', 'darwin')).toBe(true);
+    expect(isProgramFileType(`file${ext} `, '', 'darwin')).toBe(true);
+    expect(isProgramFileType(`file${ext}. .`, '', 'darwin')).toBe(true);
+  });
+
+  it('the deny decision follows the injected platform: every darwin-only extension is refused for darwin and allowed for win32 and for no platform', () => {
+    let checked = 0;
+    for (const ext of SPEC_DARWIN_DENY) {
+      if (DEFAULT_OPEN_DENY.includes(ext)) continue; // the shared list refuses these everywhere
+      checked++;
+      expect(isProgramFileType(`x${ext}`, '', 'darwin'), ext).toBe(true);
+      expect(isProgramFileType(`x${ext}`, '', 'win32'), ext).toBe(false);
+      expect(isProgramFileType(`x${ext}`, ''), ext).toBe(false);
+      expect(isProgramFileType(`x${ext}`), ext).toBe(false);
+    }
+    expect(checked).toBeGreaterThan(40); // not an empty-loop pass
+  });
+
+  it('darwin also refuses everything in DEFAULT_OPEN_DENY', () => {
+    for (const ext of DEFAULT_OPEN_DENY) expect(isProgramFileType(`file${ext}`, '', 'darwin'), ext).toBe(true);
+    for (const n of ['run.EXE', 'x.Ps1', 'a/setup.MSI', 'x.sh', 'x.py', 'x.js', 'x.jar', 'x.iso']) expect(isProgramFileType(n, '', 'darwin'), n).toBe(true);
+  });
+
+  it('only the last extension and the last path segment count', () => {
+    for (const n of ['run.command.txt', 'x.app.bak', 'a.pkg.pdf', 'tools.app/README', 'build.command/notes.txt', 'My.app/Contents/readme.md']) expect(isProgramFileType(n, '', 'darwin'), n).toBe(false);
+    for (const n of ['readme.txt.command', 'a.pdf.pkg', 'x.tar.zsh', 'docs.d/run.command']) expect(isProgramFileType(n, '', 'darwin'), n).toBe(true);
+  });
+
+  it('whole extensions are compared, not prefixes or suffixes', () => {
+    for (const n of ['a.commands', 'a.apps', 'a.pkgs', 'a.plx', 'a.rbx', 'a.pls', 'a.xapp', 'a.dmgx', 'a.scripts', 'a.php3x', 'a.lual']) expect(isProgramFileType(n, '', 'darwin'), n).toBe(false);
+  });
+
+  it('files with no extension and everyday types are allowed', () => {
+    for (const n of ['README', 'Makefile', 'LICENSE', 'noext.', 'noext ', 'dir.app/README', 'a.txt', 'a.md', 'a.pdf', 'a.docx', 'a.png', 'a.jpg', 'a.json', 'a.html', 'a.ts', 'a.swift', 'a.plist', '.gitignore']) {
+      expect(isProgramFileType(n, '', 'darwin'), JSON.stringify(n)).toBe(false);
+    }
+  });
+});
+
+describe('resolveEditorMac', () => {
+  const HOME = '/Users/tester';
+  const VSCODE = '/Applications/Visual Studio Code.app';
+  const VSCODE_USER = '/Users/tester/Applications/Visual Studio Code.app';
+  const NOT_FOUND = 'The configured external editor was not found';
+  const MUST_BE_ABSOLUTE = 'The configured external editor must be the absolute path of an app or program.';
+  const macExists = (...paths: string[]) => {
+    const seen: string[] = [];
+    const fn = (p: string): boolean => {
+      seen.push(p);
+      return paths.includes(p);
+    };
+    return { fn, seen };
+  };
+
+  it('empty value and "code" both mean VS Code: /Applications first, then ~/Applications; spawned as open -a <bundle>', () => {
+    for (const value of ['', '   ', 'code']) {
+      expect(resolveEditorMac(value, HOME, macExists(VSCODE).fn), JSON.stringify(value)).toEqual({ ok: true, file: '/usr/bin/open', args: ['-a', VSCODE] });
+      expect(resolveEditorMac(value, HOME, macExists(VSCODE_USER).fn), JSON.stringify(value)).toEqual({ ok: true, file: '/usr/bin/open', args: ['-a', VSCODE_USER] });
+      expect(resolveEditorMac(value, HOME, macExists(VSCODE, VSCODE_USER).fn), JSON.stringify(value)).toEqual({ ok: true, file: '/usr/bin/open', args: ['-a', VSCODE] });
+    }
+  });
+
+  it('VS Code not installed: not ok with "The configured external editor was not found" (never a bare "code" looked up through PATH)', () => {
+    for (const value of ['', 'code']) {
+      const r = resolveEditorMac(value, HOME, () => false);
+      expect(r.ok, value).toBe(false);
+      if (!r.ok) expect(r.error, value).toContain(NOT_FOUND);
+    }
+  });
+
+  it('only absolute paths are ever checked for existence', () => {
+    const probe = macExists(VSCODE);
+    resolveEditorMac('', HOME, probe.fn);
+    resolveEditorMac('/Applications/Sublime Text.app', HOME, probe.fn);
+    resolveEditorMac('subl', HOME, probe.fn);
+    resolveEditorMac('./edit', HOME, probe.fn);
+    expect(probe.seen.length).toBeGreaterThan(0);
+    for (const p of probe.seen) expect(p.startsWith('/'), p).toBe(true);
+  });
+
+  it('an absolute path to an existing .app is started as open -a <path> (spaces survive, one argument)', () => {
+    for (const app of ['/Applications/Sublime Text.app', '/Users/tester/Applications/Zed.app', '/Applications/My Editor.app']) {
+      expect(resolveEditorMac(app, HOME, macExists(app).fn), app).toEqual({ ok: true, file: '/usr/bin/open', args: ['-a', app] });
+    }
+  });
+
+  it('a trailing slash on an existing .app is stripped: open -a <path without the slash>, never the bundle spawned directly', () => {
+    for (const [value, app] of [['/Applications/Foo.app/', '/Applications/Foo.app'], ['/Applications/Sublime Text.app/', '/Applications/Sublime Text.app']] as const) {
+      const r = resolveEditorMac(value, HOME, macExists(value, app).fn);
+      expect(r, value).toEqual({ ok: true, file: '/usr/bin/open', args: ['-a', app] });
+      expect(r.ok && r.file === value, value).toBe(false);
+    }
+    // only the slashed form exists on disk (as the injected exists sees it): still resolved as an app
+    expect(resolveEditorMac('/Applications/Foo.app/', HOME, macExists('/Applications/Foo.app/').fn)).toEqual({ ok: true, file: '/usr/bin/open', args: ['-a', '/Applications/Foo.app'] });
+  });
+
+  it('an absolute path to an existing program file is spawned directly (no open, no leading arguments)', () => {
+    for (const exe of ['/usr/local/bin/subl', '/opt/homebrew/bin/code', '/Users/tester/bin/my edit']) {
+      expect(resolveEditorMac(exe, HOME, macExists(exe).fn), exe).toEqual({ ok: true, file: exe, args: [] });
+    }
+  });
+
+  it('an absolute path that does not exist: not ok, NOT_FOUND text (exists was asked about it)', () => {
+    for (const p of ['/Applications/Missing.app', '/usr/local/bin/missing']) {
+      const probe = macExists();
+      const r = resolveEditorMac(p, HOME, probe.fn);
+      expect(probe.seen, p).toContain(p);
+      expect(r.ok, p).toBe(false);
+      if (!r.ok) expect(r.error, p).toContain(NOT_FOUND);
+    }
+  });
+
+  it('relative paths, bare names, ~, drive paths and backslash paths are refused with the new text, even when "exists" says yes', () => {
+    for (const p of ['subl', 'code.app', 'edit', './edit', '../edit', 'tools/edit', 'Applications/Zed.app', '~/bin/edit', '~', 'C:\\Tools\\edit.exe', 'C:/Tools/edit.exe', '\\edit']) {
+      const r = resolveEditorMac(p, HOME, () => true);
+      expect(r.ok, p).toBe(false);
+      if (!r.ok) expect(r.error, p).toBe(MUST_BE_ABSOLUTE);
+    }
+  });
+
+  it('control characters, quotes and shell-ish characters in the path are refused (BAD_CHARS), even when "exists" says yes', () => {
+    for (const p of ['/Applications/a"b.app', '/Applications/a\nb.app', '/Applications/a\u0000b.app', '/Applications/a<b.app', '/Applications/a>b.app', '/Applications/a|b.app', '/Applications/a*b.app', '/Applications/a?b.app', '/bin/ed\titor']) {
+      const r = resolveEditorMac(p, HOME, () => true);
+      expect(r.ok, JSON.stringify(p)).toBe(false);
     }
   });
 });

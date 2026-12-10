@@ -242,6 +242,43 @@ describe('roots mode', () => {
   });
 });
 
+/*
+ * macOS start folder (P3). ASSUMED SHAPE: FsListerOptions gains `platform?: string` (default process.platform) and `home?: string`
+ * (default os.homedir()). Only startFolder() uses them; the module-level `win` check for path validation stays on the real platform,
+ * so these run on a Windows host. Fixtures are mkdtemp dirs; the real home and C:\repos are never listed.
+ */
+describe('native start folder on macOS', () => {
+  const drives = [parse(ROOT).root.slice(0, 2)];
+  const darwinLister = (home: string) => createFsLister({ mode: 'native', roots: [], drives, platform: 'darwin', home });
+
+  it('is <home>/repos when it exists', async () => {
+    const home = fresh('gitslappin-fs-machome');
+    mkdirSync(join(home, 'repos'));
+    mkdirSync(join(home, 'repos', 'proj'));
+    const r = await darwinLister(home).list();
+    expect(r.path.toLowerCase()).toBe(join(home, 'repos').toLowerCase());
+    expect(names(r)).toEqual(['proj']); // proves the listing ran in that folder
+  });
+
+  it('is <home> when <home>/repos does not exist (and does not fall back to C:\\repos)', async () => {
+    const home = fresh('gitslappin-fs-machome-norepos');
+    mkdirSync(join(home, 'Documents'));
+    const r = await darwinLister(home).list();
+    expect(r.path.toLowerCase()).toBe(home.toLowerCase());
+    expect(names(r)).toEqual(['Documents']);
+  });
+
+  it('an explicit path still wins over the start folder, and roots mode still starts at roots[0]', async () => {
+    const home = fresh('gitslappin-fs-machome-explicit');
+    mkdirSync(join(home, 'repos'));
+    const other = fresh('gitslappin-fs-machome-other');
+    expect((await darwinLister(home).list(other)).path.toLowerCase()).toBe(other.toLowerCase());
+    const root = fresh('gitslappin-fs-machome-root');
+    const rooted = createFsLister({ mode: 'roots', roots: [root], platform: 'darwin', home });
+    expect((await rooted.list()).path.toLowerCase()).toBe(root.toLowerCase());
+  });
+});
+
 describe('toHostPath', () => {
   const pairs = [{ host: 'Z:/gitslappin-host', container: 'C:/gitslappin-tests/mnt' }];
   it('swaps the container prefix for the host prefix on whole segments only', () => {

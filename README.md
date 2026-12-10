@@ -11,22 +11,49 @@ A local, GitKraken-style git GUI. A Node server listens on 127.0.0.1 and the UI 
 - Viewing: compare commits, File History and Blame, Hide/Solo branches.
 - Drag a branch onto another for Merge, Rebase or Push; full keyboard shortcuts (Ctrl+/ lists them); command palette (Ctrl+P); working menu bar.
 - Right-click a file in a commit's file list: File History, File Blame, external diff tool, external editor, default program, Show in folder, Copy file path, Edit file (in-app editor, also via Edit in Working Directory on a commit diff), Delete file (moved to a trash folder inside .git, undoable) and Restore file from this commit. The diff tool, editor, default-program and Show in folder items are desktop only (hidden in Docker).
-- In-app terminal panel (Terminal button or Ctrl+`). Security: local only. It needs Windows, the server bound to 127.0.0.1 and a one-time ticket over a WebSocket, and it is always off in Docker.
+- In-app terminal panel (Terminal button or Ctrl+`). Security: local only. It needs Windows or macOS, the server bound to 127.0.0.1 and a one-time ticket over a WebSocket, and it is always off in Docker.
 
 ## Requirements
 - Node 24
 - git 2.26 or newer (the server checks this at startup)
-- Microsoft Edge or Google Chrome (Windows)
+- Microsoft Edge or Google Chrome (Windows); on a Mac see [Running on macOS](#running-on-macos)
 
 ## Use
 ```
 npm install
 npm start                      # builds the client if needed, starts the server, opens the app window
-npm run install-shortcut       # creates GitSlappin.lnk on the Desktop and in the Start menu
+npm run install-shortcut       # Windows: creates GitSlappin.lnk on the Desktop and in the Start menu; macOS: creates ~/Applications/GitSlappin.app
 npm run install-shortcut -- --dry-run   # prints the plan as JSON, writes nothing
 npm run dev                    # development servers
 npm run build                  # build shared, client and server checks
 ```
+
+## Running on macOS
+GitSlappin runs natively on a Mac. Nothing is signed or notarized and the `.app` is generated on your Mac, never downloaded.
+
+Requirements:
+- git 2.26 or newer: Xcode Command Line Tools (`xcode-select --install`) or Homebrew git.
+- Node 24 (same as Windows).
+- Microsoft Edge, Google Chrome or Brave (in `/Applications` or `~/Applications`) for the app window. Without one, GitSlappin opens in your default browser instead, and the `?token=` link then stays in that browser's history.
+
+Install:
+```
+git clone <this repo>
+cd gitslappin
+npm install
+npm run install-shortcut       # creates ~/Applications/GitSlappin.app
+```
+`npm run build` is not needed first: `npm start` (which the app runs) builds the client itself when `client/dist` is missing or older than its sources, and the server runs from source. Run `npm run build` only if you want the type checks. The first launch is slower because of that client build.
+
+- Start it by double-clicking `~/Applications/GitSlappin.app` or from Spotlight. If macOS blocks the first run (the app is unsigned), right-click it and choose Open.
+- It starts the server in the background and writes its log to `~/Library/Logs/GitSlappin.log`.
+- The app remembers the folder of the clone it was made from. If you move the clone, run `npm run install-shortcut` again. The script refuses to overwrite a `GitSlappin.app` made by a different clone, and writes nothing in that case. Use `npm run install-shortcut -- --dry-run` to see the plan first.
+- In-app terminal: runs your login shell (`$SHELL`, falling back to `/bin/zsh`). It needs `node-pty` to build during `npm install` (Xcode Command Line Tools); if it cannot, the terminal is simply off and everything else works.
+- External editor: set `GITSLAPPIN_EDITOR` to the absolute path of an `.app` or a program. Empty or `code` = Visual Studio Code in `/Applications` or `~/Applications`.
+- "Show in folder", "Open in default program" and the terminal button open Finder and Terminal.app. Opening a file in its default program is refused for file types that run as a program (scripts, `.app`, installers and similar).
+- Data (recent repos, tabs, preferences) lives in `~/.gitslappin`. Override with `GITSLAPPIN_DATA_DIR`.
+- Docker on a Mac: `cp .env.example .env`, then set `REPOS_DIR=/Users/<you>/repos` and `SSH_DIR=/Users/<you>/.ssh` (see [Run with Docker](#run-with-docker) for the SSH folder advice). Set `GITSLAPPIN_AUTOCRLF=input`, the usual value on a Mac.
+- Not verified on real hardware yet: this was built and unit-tested from Windows, so the first install on a Mac is the real test. Please report what breaks.
 
 ## Run with Docker
 Optional second way to run GitSlappin. Native `npm start` is unchanged.
@@ -57,7 +84,7 @@ npm run test:docker            # builds the image and runs a smoke test; skips w
 Playwright uses Edge (`channel: 'msedge'`) and builds first (`npm run build`). Fixture repos are created only under the system temp folder (`gitslappin-tests`).
 
 ## Data
-Recent repos, open tabs, preferences and the single-instance lock live in `%APPDATA%\GitSlappin`. On the first start after the rename from GitGit, recent.json, tabs.json and prefs.json are copied (never moved) from `%APPDATA%\GitGit` when the new folder does not exist yet. Environment variables:
+Recent repos, open tabs, preferences and the single-instance lock live in `%APPDATA%\GitSlappin` (on a Mac, `~/.gitslappin`). On the first start after the rename from GitGit, recent.json, tabs.json and prefs.json are copied (never moved) from `%APPDATA%\GitGit` when the new folder does not exist yet. Environment variables:
 - `GITSLAPPIN_DATA_DIR` - data folder
 - `GITSLAPPIN_PORT` - port (default 4417)
 - `GITSLAPPIN_TOKEN` - access token (default: random per launch)
@@ -66,7 +93,7 @@ Recent repos, open tabs, preferences and the single-instance lock live in `%APPD
 - `GITSLAPPIN_REPO_ROOTS` - when set, only repos under these folders (separated by `;`) can be opened
 - `GITSLAPPIN_WATCH` - `events` (default) or `poll`; how repo changes are detected for auto-refresh (Docker compose sets `poll`)
 - `GITSLAPPIN_PATH_MAP` - Docker only: `host=container` pairs (separated by `;`) used to translate Windows paths typed into Open
-- `GITSLAPPIN_EDITOR` - editor for "Open in external editor": empty or `code` = VS Code (`Code.exe` from its standard install folders), otherwise an absolute path to an `.exe` (`.cmd`/`.bat` are refused)
+- `GITSLAPPIN_EDITOR` - editor for "Open in external editor": empty or `code` = VS Code (`Code.exe` from its standard install folders), otherwise an absolute path to an `.exe` (`.cmd`/`.bat` are refused). On macOS: empty or `code` = Visual Studio Code, otherwise the absolute path of an `.app` or program
 
 ## Security model
 - The server binds to 127.0.0.1 only.
