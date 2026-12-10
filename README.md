@@ -16,7 +16,8 @@ A local, GitKraken-style git GUI. A Node server listens on 127.0.0.1 and the UI 
 ## Requirements
 - Node 24
 - git 2.26 or newer (the server checks this at startup)
-- Microsoft Edge or Google Chrome (Windows); on a Mac see [Running on macOS](#running-on-macos)
+- Microsoft Edge or Google Chrome (Windows)
+- Details per system: [Running on Windows](#running-on-windows), [Running on macOS](#running-on-macos)
 
 ## Use
 ```
@@ -27,6 +28,30 @@ npm run install-shortcut -- --dry-run   # prints the plan as JSON, writes nothin
 npm run dev                    # development servers
 npm run build                  # build shared, client and server checks
 ```
+
+## Running on Windows
+Requirements:
+- git 2.26 or newer: [Git for Windows](https://git-scm.com), with its folder on `PATH`.
+- Node 24, with `node` on `PATH` (the shortcut starts `node` by name).
+- Microsoft Edge or Google Chrome in its standard install folder, for the app window. Edge is used when both are installed. Without one of them no window opens; `npm start` prints the address to open yourself.
+
+Install:
+```
+git clone <this repo>
+cd gitslappin
+npm install
+npm run install-shortcut       # creates GitSlappin.lnk on the Desktop and in the Start menu
+```
+`npm run build` is not needed first: `npm start` (which the shortcut runs) builds the client itself when `client/dist` is missing or older than its sources, and the server runs from source. Run `npm run build` only if you want the type checks. The first launch is slower because of that client build.
+
+- Start it from the Desktop shortcut or the Start menu. It starts the server hidden (no console window) and opens the app window. Starting it again while it is running opens another window on the same server.
+- Closing the window stops the server about 10 seconds later.
+- The hidden start keeps no log. If the shortcut does nothing, run `npm start` in a terminal in the clone to see the error.
+- The shortcut remembers the folder of the clone it was made from. If you move the clone, run `npm run install-shortcut` again. The script refuses to overwrite a `GitSlappin.lnk` that points at a different folder, and writes nothing in that case. Use `npm run install-shortcut -- --dry-run` to see the plan first.
+- In-app terminal: Windows PowerShell, or Git Bash when `%ProgramFiles%\Git\bin\bash.exe` exists. If `node-pty` cannot load, the terminal is simply off and everything else works.
+- External editor: set `GITSLAPPIN_EDITOR` to the absolute path of an `.exe` (`.cmd`/`.bat` are refused). Empty or `code` = VS Code from its standard install folders.
+- "Show in folder" and "Open in default program" open File Explorer; the terminal button opens a Windows PowerShell window in the repo.
+- Data (recent repos, tabs, preferences) lives in `%APPDATA%\GitSlappin`. Override with `GITSLAPPIN_DATA_DIR`.
 
 ## Running on macOS
 GitSlappin runs natively on a Mac. Nothing is signed or notarized and the `.app` is generated on your Mac, never downloaded.
