@@ -120,6 +120,21 @@ describe('buildMacPlan: launcher script', () => {
     expect(at('mkdir -p')).toBeLessThan(at('nohup'));
   });
 
+  it('hands itself to launchd first (own label per launch), serves in the foreground there and removes its own job; nohup is only the fallback', async () => {
+    const text = launcherOf(await plan());
+    const lines = text.split('\n');
+    expect(lines).toContain('case "$0" in /*) self=$0 ;; *) self=$PWD/$0 ;; esac');
+    expect(lines).toContain('job="local.gitslappin.$$"');
+    expect(lines).toContain('/bin/launchctl submit -l "$job" -- "$self" --serve "$job" && exit 0');
+    expect(lines).toContain(`  '${NODE}' scripts/start.mjs >> "$HOME/Library/Logs/GitSlappin.log" 2>&1`); // foreground: no nohup, no &
+    expect(lines).toContain('  /bin/launchctl remove "$2"');
+    const at = (s: string) => text.indexOf(s);
+    expect(at('self=$0')).toBeLessThan(at(`cd '${SAFE_REPO}'`)); // $0 is resolved before the folder changes
+    expect(at('if [ "$1" = --serve ]')).toBeLessThan(at('launchctl submit'));
+    expect(at('launchctl submit')).toBeLessThan(at('nohup'));
+    expect(at('mkdir -p')).toBeLessThan(at('if [ "$1" = --serve ]'));
+  });
+
   it('puts the directory of the node binary first on PATH', async () => {
     const node = '/Users/gitslappin-test/.nvm/versions/node/v22.1.0/bin/node';
     const text = launcherOf(await plan({ node }));

@@ -27,14 +27,30 @@ const XML_ILLEGAL = /[\0-\x08\x0B\x0C\x0E-\x1F￾￿]|[\uD800-\uDBFF](?![\uDC00-
 const shQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 const xmlEscape = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 
+/*
+ * The server must not run as a child of this unsigned app: macOS then adds about 25 ms to every program the server
+ * starts (measured: 26 ms against 1.5 ms for a no-op), and the server starts several git processes per action.
+ * So the launcher hands itself to launchd (`launchctl submit ... --serve`), which runs the server at full speed.
+ * launchd keeps a submitted job, so the --serve run removes its own job when the server exits. Each launch uses its own
+ * label; a second launch finds the running server, opens a window and ends. If launchd refuses, the old nohup start is used.
+ */
 function launcherScript(repo, node) {
+  const run = `${shQuote(node)} scripts/start.mjs >> "$HOME/Library/Logs/GitSlappin.log" 2>&1`;
   return [
     '#!/bin/sh',
+    'case "$0" in /*) self=$0 ;; *) self=$PWD/$0 ;; esac',
     `cd ${shQuote(repo)} || exit 1`,
     `PATH=${shQuote(posix.dirname(node))}:${PATH_TAIL}`,
     'export PATH',
     'mkdir -p "$HOME/Library/Logs"',
-    `nohup ${shQuote(node)} scripts/start.mjs >> "$HOME/Library/Logs/GitSlappin.log" 2>&1 &`,
+    'if [ "$1" = --serve ]; then',
+    `  ${run}`,
+    '  /bin/launchctl remove "$2"',
+    '  exit 0',
+    'fi',
+    'job="local.gitslappin.$$"',
+    '/bin/launchctl submit -l "$job" -- "$self" --serve "$job" && exit 0',
+    `nohup ${run} &`,
     'exit 0',
     '',
   ].join('\n');
